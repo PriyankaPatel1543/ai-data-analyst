@@ -1,0 +1,12 @@
+streamlit
+pandas
+duckdb
+sqlglot
+plotly
+matplotlib
+scikit-learn
+langgraph
+fpdf2
+openpyxl
+python-dotenv
+google-genai
