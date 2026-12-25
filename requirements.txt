@@ -6,6 +6,10 @@ plotly
 matplotlib
 scikit-learn
 langgraph
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+pyarrow
+pydantic
 fpdf2
 openpyxl
 python-dotenv

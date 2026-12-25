@@ -1,33 +1,73 @@
-from typing import TypedDict, Any
+from tools.utils import to_native
+from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt
+from storage import load_df, save_df
 from tools.profiling import profile_dataset
 from tools.cleaning import apply_cleaning
-from tools.rootcause import root_cause
-from tools.anomaly import detect_anomalies
+from tools.analysis import change_decomposition, segment_profile
 from agents.agents import *
 
 class State(TypedDict, total=False):
-    question: str; df: Any; profile: dict; profile_summary: str
-    cleaning_plan: list; clean_df: Any; rootcause: dict
-    anomalies: list; analysis: str; report: dict
+    question: str; dataset_id: str; profile: dict; profile_summary: str
+    schema_proposal: dict; schema: dict
+    cleaning_plan: list; clean_id: str
+    facts: dict; analysis: str; report: dict
 
-def n_profile(s):  p = profile_dataset(s["df"]); return {"profile": p, "profile_summary": profiling_agent(p)}
-def n_plan(s):     return {"cleaning_plan": cleaning_agent(s["profile"])}
-def n_clean(s):    return {"clean_df": apply_cleaning(s["df"], s["cleaning_plan"])}
-def n_analyze(s):
-    rc = root_cause(s["clean_df"]); an = detect_anomalies(s["clean_df"])
-    return {"rootcause": rc, "anomalies": an, "analysis": analytics_agent(s["question"], rc, an)}
-def n_report(s):   return {"report": report_agent(s["question"], s["analysis"], s["profile_summary"])}
+def n_profile(s):
+    p = to_native(profile_dataset(load_df(s["dataset_id"])))
+    return {"profile": p, "profile_summary": profiling_agent(p)}
 
-# Phase 1: up to the cleaning proposal (user approves in the UI)
-g1 = StateGraph(State)
-g1.add_node("profile", n_profile); g1.add_node("plan", n_plan)
-g1.add_edge(START, "profile"); g1.add_edge("profile", "plan"); g1.add_edge("plan", END)
-phase1 = g1.compile()
+def n_infer(s):
+    raw = schema_agent(s["profile"], s["question"])
+    return {"schema_proposal": to_native(validate_schema(raw, s["profile"]))}
 
-# Phase 2: after approval
-g2 = StateGraph(State)
-g2.add_node("clean", n_clean); g2.add_node("analyze", n_analyze); g2.add_node("report", n_report)
-g2.add_edge(START, "clean"); g2.add_edge("clean", "analyze")
-g2.add_edge("analyze", "report"); g2.add_edge("report", END)
-phase2 = g2.compile()
+def n_confirm_schema(s):
+    decision = interrupt({"type": "confirm_schema", "proposal": s["schema_proposal"]})
+    return {"schema": decision["schema"]}
+
+def n_plan(s):
+    return {"cleaning_plan": cleaning_agent(s["profile"])}
+
+def n_approve(s):
+    d = interrupt({"type": "approve_cleaning", "plan": s["cleaning_plan"]})
+    return {"cleaning_plan": d["plan"] if d["approved"] else []}
+
+def n_clean(s):
+    clean = apply_cleaning(load_df(s["dataset_id"]), s["cleaning_plan"])
+    return {"clean_id": save_df(clean)}
+
+def n_change(s):
+    sc = s["schema"]
+    return {"facts": to_native(change_decomposition(load_df(s["clean_id"]), sc["time_col"],
+                                                    sc["metric_col"], sc["agg"], sc["dimensions"]))}
+
+def n_segments(s):
+    sc = s["schema"]
+    return {"facts": to_native(segment_profile(load_df(s["clean_id"]), sc["metric_col"], sc["dimensions"]))}
+
+def n_explain(s):
+    return {"analysis": analytics_agent(s["question"], s["facts"], [])}
+
+def n_report(s):
+    return {"report": report_agent(s["question"], s["analysis"], s["profile_summary"])}
+
+def route(s):
+    return "change" if s["schema"].get("time_col") else "segments"
+
+g = StateGraph(State)
+for name, fn in [("profile", n_profile), ("infer", n_infer), ("confirm_schema", n_confirm_schema),
+                 ("plan", n_plan), ("approve", n_approve), ("clean", n_clean),
+                 ("change", n_change), ("segments", n_segments),
+                 ("explain", n_explain), ("report", n_report)]:
+    g.add_node(name, fn)
+
+g.add_edge(START, "profile"); g.add_edge("profile", "infer")
+g.add_edge("infer", "confirm_schema"); g.add_edge("confirm_schema", "plan")
+g.add_edge("plan", "approve"); g.add_edge("approve", "clean")
+g.add_conditional_edges("clean", route, {"change": "change", "segments": "segments"})
+g.add_edge("change", "explain"); g.add_edge("segments", "explain")
+g.add_edge("explain", "report"); g.add_edge("report", END)
+
+def build_graph(checkpointer):
+    return g.compile(checkpointer=checkpointer)
